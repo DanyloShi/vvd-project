@@ -6,18 +6,12 @@ from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.window import Window
 
+from spotify_input import processed_directory, read_release_info, read_table
+
 
 BASE_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = BASE_DIR.parent
-PROCESSED_DIR = Path(os.environ.get("SPOTIFY_PROCESSED_DIR", PROJECT_ROOT / "data" / "processed"))
-
-SONGS_FILE = str(PROCESSED_DIR / "songs.csv")
-GENRES_FILE = str(PROCESSED_DIR / "genres.csv")
-SONG_GENRES_FILE = str(PROCESSED_DIR / "song_genres.csv")
-ACTIVITY_FILE = str(PROCESSED_DIR / "activity.csv")
-AUDIO_FILE = str(PROCESSED_DIR / "audio_features.csv")
-RELEASE_FILE = str(PROCESSED_DIR / "release_info.csv")
-SIMILAR_FILE = str(PROCESSED_DIR / "similar_songs.csv")
+PROCESSED_DIR = processed_directory(PROJECT_ROOT)
 
 OUTPUT_DIR = Path(os.environ.get("SPOTIFY_QUERY_OUTPUT", PROJECT_ROOT / "results" / "khomyshyn"))
 PLANS_DIR = OUTPUT_DIR / "plans"
@@ -65,63 +59,13 @@ OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 PLANS_DIR.mkdir(parents=True, exist_ok=True)
 
 
-songs_df = (
-    spark.read
-    .option("header", True)
-    .option("inferSchema", True)
-    .option("multiLine", True)
-    .csv(SONGS_FILE)
-)
-songs_df = normalize_bom_column(songs_df)
-
-genres_df = (
-    spark.read
-    .option("header", True)
-    .option("inferSchema", True)
-    .csv(GENRES_FILE)
-)
-song_genres_map_df = (
-    spark.read
-    .option("header", True)
-    .option("inferSchema", True)
-    .csv(SONG_GENRES_FILE)
-)
-activity_df = (
-    spark.read
-    .option("header", True)
-    .option("inferSchema", True)
-    .csv(ACTIVITY_FILE)
-)
-audio_df = (
-    spark.read
-    .option("header", True)
-    .option("inferSchema", True)
-    .csv(AUDIO_FILE)
-)
-release_df = (
-    spark.read
-    .option("header", True)
-    .option("inferSchema", True)
-    .csv(RELEASE_FILE)
-    .withColumn("Release Date", F.to_date(F.col("Release Date"), "yyyy-MM-dd"))
-)
-
-release_df = release_df.withColumn(
-    "length_seconds",
-    F.when(
-        F.col("Length").rlike(r"^\d{1,2}:\d{2}$"),
-        F.split(F.col("Length"), ":").getItem(0).cast("int") * 60
-        + F.split(F.col("Length"), ":").getItem(1).cast("int")
-    ).otherwise(F.lit(None).cast("int"))
-)
-
-similar_df = (
-    spark.read
-    .option("header", True)
-    .option("inferSchema", True)
-    .option("multiLine", True)
-    .csv(SIMILAR_FILE)
-)
+songs_df = normalize_bom_column(read_table(spark, PROCESSED_DIR, "songs", multiline=True))
+genres_df = read_table(spark, PROCESSED_DIR, "genres")
+song_genres_map_df = read_table(spark, PROCESSED_DIR, "song_genres")
+activity_df = read_table(spark, PROCESSED_DIR, "activity")
+audio_df = read_table(spark, PROCESSED_DIR, "audio_features")
+release_df = read_release_info(spark, PROCESSED_DIR)
+similar_df = read_table(spark, PROCESSED_DIR, "similar_songs", multiline=True)
 
 song_genres_df = (
     song_genres_map_df
