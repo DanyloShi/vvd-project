@@ -1,7 +1,6 @@
-from glob import glob
 import os
-import shutil
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
@@ -10,7 +9,7 @@ from pyspark.sql.window import Window
 
 BASE_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = BASE_DIR.parent
-PROCESSED_DIR = PROJECT_ROOT / "data" / "processed"
+PROCESSED_DIR = Path(os.environ.get("SPOTIFY_PROCESSED_DIR", PROJECT_ROOT / "data" / "processed"))
 
 SONGS_FILE = str(PROCESSED_DIR / "songs.csv")
 GENRES_FILE = str(PROCESSED_DIR / "genres.csv")
@@ -20,22 +19,17 @@ AUDIO_FILE = str(PROCESSED_DIR / "audio_features.csv")
 RELEASE_FILE = str(PROCESSED_DIR / "release_info.csv")
 SIMILAR_FILE = str(PROCESSED_DIR / "similar_songs.csv")
 
-OUTPUT_DIR = PROJECT_ROOT / "results" / "khomyshyn"
+OUTPUT_DIR = Path(os.environ.get("SPOTIFY_QUERY_OUTPUT", PROJECT_ROOT / "results" / "khomyshyn"))
 PLANS_DIR = OUTPUT_DIR / "plans"
 
 
 def save_single_csv(df, output_file):
-    temp_dir = output_file + "_tmp"
-
-    if os.path.exists(temp_dir):
-        shutil.rmtree(temp_dir)
-    if os.path.exists(output_file):
-        os.remove(output_file)
-
-    df.coalesce(1).write.mode("overwrite").option("header", True).csv(temp_dir)
-    part_file = glob(os.path.join(temp_dir, "part-*.csv"))[0]
-    shutil.move(part_file, output_file)
-    shutil.rmtree(temp_dir)
+    target = Path(output_file)
+    with TemporaryDirectory(prefix=".export-", dir=target.parent) as directory:
+        csv_dir = Path(directory) / "csv"
+        df.coalesce(1).write.option("header", True).csv(str(csv_dir))
+        part_file, = csv_dir.glob("part-*.csv")
+        part_file.replace(target)
 
 
 def normalize_bom_column(df):
@@ -71,15 +65,11 @@ OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 PLANS_DIR.mkdir(parents=True, exist_ok=True)
 
 
-for old_csv in OUTPUT_DIR.glob("q*.csv"):
-    old_csv.unlink(missing_ok=True)
-for old_plan in PLANS_DIR.glob("q*_plan.txt"):
-    old_plan.unlink(missing_ok=True)
-
 songs_df = (
     spark.read
     .option("header", True)
     .option("inferSchema", True)
+    .option("multiLine", True)
     .csv(SONGS_FILE)
 )
 songs_df = normalize_bom_column(songs_df)
@@ -129,6 +119,7 @@ similar_df = (
     spark.read
     .option("header", True)
     .option("inferSchema", True)
+    .option("multiLine", True)
     .csv(SIMILAR_FILE)
 )
 
@@ -171,7 +162,7 @@ q1 = (
         F.round(F.avg("Popularity"), 2).alias("avg_popularity"),
         F.max("Popularity").alias("max_popularity"),
     )
-    .orderBy(F.desc("hits_count"), F.desc("avg_popularity"))
+    .orderBy(F.desc("hits_count"), F.desc("avg_popularity"), F.asc("Artist(s)"))
     .limit(10)
 )
 save_question_result(
@@ -195,7 +186,7 @@ q2 = (
         F.round(F.avg("Energy"), 2).alias("avg_energy"),
     )
     .filter(F.col("tracks_count") >= 50)
-    .orderBy(F.desc("avg_tempo"), F.desc("avg_energy"))
+    .orderBy(F.desc("avg_tempo"), F.desc("avg_energy"), F.asc("genre_name"))
     .limit(20)
 )
 save_question_result(
@@ -205,7 +196,7 @@ save_question_result(
 )
 
 genre_rank_window = Window.partitionBy("genre_name").orderBy(
-    F.desc("Popularity"), F.desc("Danceability")
+    F.desc("Popularity"), F.desc("Danceability"), F.asc("song_id")
 )
 q3 = (
     song_genres_df
@@ -214,6 +205,7 @@ q3 = (
         on="song_id",
         how="inner",
     )
+    .filter(F.col("Popularity").isNotNull())
     .withColumn("genre_rank", F.row_number().over(genre_rank_window))
     .filter(F.col("genre_rank") <= 3)
     .select("genre_name", "genre_rank", "Artist(s)", "song", "Popularity", "Danceability")
@@ -229,29 +221,30 @@ q4 = (
     curated_df
     .filter(F.col("Album").isNotNull())
     .filter(F.trim(F.col("Album")) != "")
-    .groupBy("Album")
+    .filter(F.col("Popularity").isNotNull())
+    .groupBy("Artist(s)", "Album")
     .agg(
         F.count("*").alias("tracks_count"),
         F.round(F.avg("Popularity"), 2).alias("avg_popularity"),
         F.max("Popularity").alias("max_popularity"),
     )
     .filter(F.col("tracks_count") >= 5)
-    .orderBy(F.desc("avg_popularity"), F.desc("tracks_count"))
+    .orderBy(F.desc("avg_popularity"), F.desc("tracks_count"), F.asc("Artist(s)"), F.asc("Album"))
     .limit(20)
 )
 save_question_result(
     "q4_top_albums_avg_popularity",
-    "Які альбоми мають найвищу середню популярність (мінімум 5 треків).",
+    "Які альбоми виконавців мають найвищу середню популярність (мінімум 5 оцінених треків).",
     q4,
 )
 
 year_rank_window = Window.partitionBy("release_year").orderBy(
-    F.desc("Popularity"), F.asc("song")
+    F.desc("Popularity"), F.asc("song"), F.asc("song_id")
 )
 q5 = (
     release_df
-    .join(curated_df.select("song_id", "Artist(s)", "song"), on="song_id", how="inner")
-    .filter(F.col("Release Date").isNotNull())
+    .join(songs_df.select("song_id", "Artist(s)", "song"), on="song_id", how="inner")
+    .filter(F.col("Release Date").isNotNull() & F.col("Popularity").isNotNull())
     .withColumn("release_year", F.year(F.col("Release Date")))
     .withColumn("year_rank", F.row_number().over(year_rank_window))
     .filter(F.col("year_rank") <= 1)
@@ -278,7 +271,7 @@ q6 = (
         F.round(F.avg("similarity_score"), 4).alias("avg_similarity_score"),
     )
     .filter(F.col("songs_with_similars") >= 300)
-    .orderBy(F.desc("avg_similarity_score"), F.desc("songs_with_similars"))
+    .orderBy(F.desc("avg_similarity_score"), F.desc("songs_with_similars"), F.asc("genre_name"))
 )
 save_question_result(
     "q6_genre_similarity_quality",
