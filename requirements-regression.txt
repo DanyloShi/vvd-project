@@ -1,0 +1,5 @@
+-r requirements-analysis.txt
+catboost==1.2.10
+pandas==2.3.3
+pyarrow==23.0.1
+scikit-learn==1.7.2
