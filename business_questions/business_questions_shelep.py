@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from pyspark.sql import SparkSession
 from pyspark.sql.functions import col, count, avg, year, desc, round as spark_round, row_number
 from pyspark.sql.window import Window
@@ -5,6 +7,8 @@ from pyspark.sql.functions import dense_rank
 import os
 import shutil
 from glob import glob
+
+from spotify_input import processed_directory, read_release_info, read_table
 
 
 spark = SparkSession.builder \
@@ -16,11 +20,9 @@ spark = SparkSession.builder \
 spark.sparkContext.setLogLevel("ERROR")
 
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-PROJECT_ROOT = os.path.dirname(BASE_DIR)
-
-PROCESSED_DIR = os.path.join(PROJECT_ROOT, "data", "processed")
-RESULTS_DIR = os.path.join(PROJECT_ROOT, "results", "shelep")
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROCESSED_DIR = processed_directory(PROJECT_ROOT)
+RESULTS_DIR = PROJECT_ROOT / "results" / "shelep" / PROCESSED_DIR.name
 
 os.makedirs(RESULTS_DIR, exist_ok=True)
 
@@ -52,34 +54,23 @@ def explain_and_save(df, question_name, file_name):
     save_single_csv(df, os.path.join(RESULTS_DIR, file_name))
 
 
-songs_df = spark.read.option("header", True).option("inferSchema", True).csv(
-    os.path.join(PROCESSED_DIR, "songs.csv")
-)
+songs_df = read_table(spark, PROCESSED_DIR, "songs", multiline=True)
+genres_df = read_table(spark, PROCESSED_DIR, "genres")
+song_genres_df = read_table(spark, PROCESSED_DIR, "song_genres").dropDuplicates(["song_id", "genre_id"])
+release_info_df = read_release_info(spark, PROCESSED_DIR)
+audio_features_df = read_table(spark, PROCESSED_DIR, "audio_features")
+activity_df = read_table(spark, PROCESSED_DIR, "activity")
 
-genres_df = spark.read.option("header", True).option("inferSchema", True).csv(
-    os.path.join(PROCESSED_DIR, "genres.csv")
-)
+for name, frame, key in (
+    ("songs", songs_df, "song_id"),
+    ("genres", genres_df, "genre_id"),
+    ("release_info", release_info_df, "song_id"),
+    ("audio_features", audio_features_df, "song_id"),
+    ("activity", activity_df, "song_id"),
+):
+    if frame.groupBy(key).count().where(col(key).isNull() | (col("count") > 1)).take(1):
+        raise ValueError(f"{name} must have unique, non-null {key}")
 
-song_genres_df = spark.read.option("header", True).option("inferSchema", True).csv(
-    os.path.join(PROCESSED_DIR, "song_genres.csv")
-)
-
-release_info_df = spark.read.option("header", True).option("inferSchema", True).csv(
-    os.path.join(PROCESSED_DIR, "release_info.csv")
-)
-
-audio_features_df = spark.read.option("header", True).option("inferSchema", True).csv(
-    os.path.join(PROCESSED_DIR, "audio_features.csv")
-)
-
-activity_df = spark.read.option("header", True).option("inferSchema", True).csv(
-    os.path.join(PROCESSED_DIR, "activity.csv")
-)
-
-
-# ----------------------------------------------------------------------
-# 1. Середня популярність кожного альбому певного артиста
-# ----------------------------------------------------------------------
 
 ARTIST_NAME = "Taylor Swift"
 
@@ -92,7 +83,7 @@ q1 = (
         spark_round(avg("Popularity"), 2).alias("avg_popularity"),
         count("song_id").alias("songs_count")
     )
-    .orderBy(desc("avg_popularity"))
+    .orderBy(desc("avg_popularity"), "Album")
 )
 
 explain_and_save(
@@ -102,9 +93,6 @@ explain_and_save(
 )
 
 
-# ----------------------------------------------------------------------
-# 2. Топ-5 жанрів серед пісень для тренувань
-# ----------------------------------------------------------------------
 
 q2 = (
     activity_df
@@ -113,7 +101,7 @@ q2 = (
     .filter(col("Good for Exercise") == 1)
     .groupBy("genre_name")
     .agg(count("song_id").alias("songs_count"))
-    .orderBy(desc("songs_count"))
+    .orderBy(desc("songs_count"), "genre_name")
     .limit(5)
 )
 
@@ -124,9 +112,6 @@ explain_and_save(
 )
 
 
-# ----------------------------------------------------------------------
-# 3. Топ-5 найпопулярніших пісень у кожному жанрі
-# ----------------------------------------------------------------------
 
 genre_popularity_df = (
     songs_df
@@ -135,6 +120,7 @@ genre_popularity_df = (
     .join(genres_df, "genre_id", "inner")
     .select(
         "genre_name",
+        "song_id",
         "Artist(s)",
         "song",
         "Album",
@@ -142,12 +128,13 @@ genre_popularity_df = (
     )
 )
 
-genre_window = Window.partitionBy("genre_name").orderBy(desc("Popularity"))
+genre_window = Window.partitionBy("genre_name").orderBy(desc("Popularity"), "song_id")
 
 q3 = (
-    genre_popularity_df
+    genre_popularity_df.where(col("Popularity").isNotNull())
     .withColumn("rank_in_genre", row_number().over(genre_window))
     .filter(col("rank_in_genre") == 1)
+    .drop("song_id")
     .orderBy("genre_name")
 )
 
@@ -158,9 +145,6 @@ explain_and_save(
 )
 
 
-# ----------------------------------------------------------------------
-# 4. Середні аудіо-характеристики Energy та Danceability по жанрах
-# ----------------------------------------------------------------------
 
 q4 = (
     audio_features_df
@@ -172,7 +156,7 @@ q4 = (
         spark_round(avg("Danceability"), 3).alias("avg_danceability"),
         count("song_id").alias("songs_count")
     )
-    .orderBy(desc("avg_energy"))
+    .orderBy(desc("avg_energy"), "genre_name")
 )
 
 explain_and_save(
@@ -182,9 +166,6 @@ explain_and_save(
 )
 
 
-# ----------------------------------------------------------------------
-# 5. Найбільш поширена емоція та середній Positiveness для кожного року
-# ----------------------------------------------------------------------
 
 year_emotion_df = (
     release_info_df
@@ -194,7 +175,7 @@ year_emotion_df = (
 )
 
 emotion_counts_df = (
-    year_emotion_df
+    year_emotion_df.where(col("emotion").isNotNull())
     .groupBy("year", "emotion")
     .agg(count("song_id").alias("emotion_count"))
 )
@@ -223,7 +204,7 @@ avg_positiveness_df = (
 q5 = (
     most_common_emotion_df
     .join(avg_positiveness_df, "year", "inner")
-    .orderBy("year")
+    .orderBy("year", "most_common_emotion")
 )
 
 explain_and_save(
@@ -233,9 +214,6 @@ explain_and_save(
 )
 
 
-# ----------------------------------------------------------------------
-# 6. Топ-15 пісень для роботи/навчання та релаксації
-# ----------------------------------------------------------------------
 
 q6 = (
     activity_df
@@ -245,15 +223,10 @@ q6 = (
         (col("Good for Work/Study") == 1) &
         (col("Good for Relaxation/Meditation") == 1)
     )
-    .select(
-        "Artist(s)",
-        "song",
-        "Album",
-        "Popularity",
-        "emotion"
-    )
-    .orderBy(desc("Popularity"))
+    .where(col("Popularity").isNotNull())
+    .orderBy(desc("Popularity"), "song_id")
     .limit(15)
+    .select("Artist(s)", "song", "Album", "Popularity", "emotion")
 )
 
 explain_and_save(

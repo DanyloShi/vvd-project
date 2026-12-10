@@ -12,3 +12,5 @@ data/
 reports/
 
 __pycache__
+
+local-docs
