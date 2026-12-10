@@ -2,9 +2,11 @@
 
 ## Вхід 01a → 01b
 
-Ноутбук 01b очікує таблицю Parquet в каталозі `data/intermediate/tracks` та
-`data/intermediate/manifest.json` з полем `raw_sha256`. Шлях до
-`data/intermediate` можна перевизначити через `SPOTIFY_INGEST_DIR`.
+Ноутбук 01b читає пакет `data/staged/spotify/<sha256>/`, який створює 01a.
+Пакет містить `rows.parquet` і `manifest.json`. Із маніфесту беруться
+`source.sha256`, `source.columns` та `source.records`. Якщо вхід отримано
+окремо або доступно кілька версій, задайте `SPOTIFY_INGEST_DIR` як шлях
+до конкретного каталогу, в якому лежить маніфест.
 
 Колонки зберігають вихідні назви CSV. Потрібні поля ідентичності, релізу,
 жанрів, аудіо, активностей і трьох рекомендованих треків. `Explicit`
