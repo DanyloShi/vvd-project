@@ -2,5 +2,13 @@
 .venv
 .env
 
+data/
+/results
 .vscode
 .DS_Store
+
+results/
+data/
+reports/
+
+__pycache__
